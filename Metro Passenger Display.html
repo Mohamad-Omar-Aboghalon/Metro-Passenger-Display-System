@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Metro Passenger Display</title>
+<meta name="claude:search" content="A bilingual Arabic and English metro passenger information display. It shows a station map with a blinking next-station marker, direction, station info, a live clock and an emergency announcement mode, with a floating control panel to advance stations. Resembles a train carriage or platform screen.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+  :root { color-scheme: light; box-sizing: border-box; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  *, *::before, *::after { box-sizing: inherit; }
+  html, body { margin: 0; min-height: 100%; background: #F5F5F2; font-family: Arial, "Helvetica Neue", sans-serif; }
+  #wrap { min-width: 900px; min-height: 500px; padding-bottom: 60px; }
+  #mapbox { padding: 30px 20px 0; }
+  canvas { display: block; width: 100%; height: 267px; background: #F5F5F2; }
+  .lbl { text-align: center; white-space: pre-line; margin: 0; }
+  #alert { color: red; font-size: 24pt; font-weight: bold; min-height: 1.2em; }
+  #next { color: #000; font-size: 32pt; font-weight: bold; margin: 30px 0 60px; }
+  #dir { color: #6E6E6E; font-size: 18pt; margin: 10px 0 25px; }
+  #info { color: #6E6E6E; font-size: 16pt; margin: 0 0 30px; }
+  #clock { position: fixed; right: 16px; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); font-size: 16pt; color: #000; white-space: pre; }
+  #control { position: fixed; left: 40px; top: 60px; width: 350px; height: 300px; background: #f0f0f0; border: 1px solid #888; box-shadow: 0 4px 14px rgba(0,0,0,.35); z-index: 5; display: flex; flex-direction: column; }
+  #ctitle { background: #fff; border-bottom: 1px solid #aaa; font-size: 12px; padding: 6px 10px; cursor: move; user-select: none; touch-action: none; }
+  #cbody { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; }
+  #cbody button { font: 14pt Arial, sans-serif; background: #e1e1e1; color: #000; border: 1px solid #adadad; padding: 4px 14px; cursor: pointer; }
+  #cbody button:hover { background: #e5f1fb; border-color: #0078d7; }
+  #cbody button#em { background: red; color: #fff; border-color: #a00; }
+  #cbody button:active { filter: brightness(.9); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="mapbox"><canvas id="map"></canvas></div>
+  <p class="lbl" id="alert"></p>
+  <p class="lbl" id="next"></p>
+  <p class="lbl" id="dir"></p>
+  <p class="lbl" id="info"></p>
+</div>
+<div id="clock"></div>
+
+<div id="control">
+  <div id="ctitle">Control Panel</div>
+  <div id="cbody">
+    <button id="bNext">Next Station</button>
+    <button id="bDir">Switch Direction</button>
+    <button id="em">Emergency</button>
+  </div>
+</div>
+
+<script>
+let blinkOn = true, alertBlinkOn = true, alertBlinking = false;
+
+const DIRECTIONS = {
+  forward:  { ar: "العاصمة → عدلي منصور", en: "Adly Mansour → Capital" },
+  backward: { ar: "عدلي منصور → العاصمة", en: "Capital → Adly Mansour" }
+};
+
+const stations = [
+  { ar: "عدلي منصور", en: "Adly Mansour", info_ar: "محطة عدلي منصور التبادلية", info_en: "Adly Mansour Interchange Station" },
+  { ar: "العبور", en: "Obour", info_ar: "مدينة العبور وكارفور العبور", info_en: "Obour City and Carrefour Obour" },
+  { ar: "المستقبل", en: "Almustakbal", info_ar: "قريبة من جامعة المستقبل", info_en: "Near Almustakbal University" },
+  { ar: "الشروق", en: "Alshorouk", info_ar: "ملاهي الشروق", info_en: "Alshorouk Park" },
+  { ar: "بدر", en: "Badr", info_ar: "قريبة من مدينة بدر", info_en: "Near Badr city" },
+  { ar: "العاشر من رمضان", en: "Asher of Ramadan", info_ar: "منطقة حيوية وكثيفة السكان", info_en: "Busy residential district" },
+  { ar: "حدائق العاصمة", en: "Hadaik alasima", info_ar: "قريبة من اشهر الكومباوندات", info_en: "Near the most famous compounds" },
+  { ar: "العاصمة", en: "Capital", info_ar: "مركز العاصمة واهم المنشئات", info_en: "Capital center and major facilities" }
+];
+
+let currentIndex = 0, direction = "forward", emergencyActive = false;
+
+const $ = id => document.getElementById(id);
+const canvas = $("map"), ctx = canvas.getContext("2d");
+const ALERT_TEXT = "🚨 نداء طارئ | EMERGENCY ANNOUNCEMENT 🚨";
+
+function drawMap() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const spacing = Math.floor((w - 200) / (stations.length - 1));
+  const y = 70;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+
+  stations.forEach((s, i) => {
+    const x = 100 + i * spacing;
+    const color = direction === "forward"
+      ? (i < currentIndex ? "red" : "green")
+      : (i > currentIndex ? "red" : "green");
+
+    if (i < stations.length - 1) {
+      ctx.strokeStyle = "#555"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(x + 12, y); ctx.lineTo(x + spacing - 12, y); ctx.stroke();
+    }
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(x, y, 12, 0, Math.PI * 2); ctx.fill();
+
+    if (i === currentIndex && blinkOn) {
+      ctx.strokeStyle = "blue"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x, y, 18, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.fillStyle = "#000";
+    ctx.font = "bold 13pt Arial, sans-serif";
+    ctx.fillText(s.ar, x, y - 30);
+    ctx.font = "bold 11pt Arial, sans-serif";
+    ctx.fillText(s.en, x, y + 35);
+  });
+}
+
+function updateDisplay() {
+  if (!alertBlinking) $("alert").textContent = emergencyActive ? ALERT_TEXT : "";
+  const s = stations[currentIndex], d = DIRECTIONS[direction];
+  $("next").textContent = `المحطة التالية | Next Station:\n${s.ar} — ${s.en}`;
+  $("dir").textContent = `الاتجاه | Direction:\n${d.ar} | ${d.en}`;
+  $("info").textContent = `معلومات | Information:\n${s.info_ar} | ${s.info_en}`;
+  drawMap();
+}
+
+function nextStation() {
+  if (direction === "forward" && currentIndex < stations.length - 1) currentIndex++;
+  else if (direction === "backward" && currentIndex > 0) currentIndex--;
+  updateDisplay();
+}
+
+function switchDirection() {
+  if (direction === "forward") { direction = "backward"; currentIndex = stations.length - 1; }
+  else { direction = "forward"; currentIndex = 0; }
+  updateDisplay();
+}
+
+function emergencyToggle() {
+  emergencyActive = !emergencyActive;
+  if (emergencyActive) { alertBlinking = true; alertBlinkOn = true; blinkAlert(); }
+  else { alertBlinking = false; $("alert").textContent = ""; }
+  updateDisplay();
+}
+
+function pad(n) { return String(n).padStart(2, "0"); }
+function updateTime() {
+  const n = new Date();
+  $("clock").textContent = `${n.getFullYear()}-${pad(n.getMonth() + 1)}-${pad(n.getDate())}  |  ${pad(n.getHours())}:${pad(n.getMinutes())}:${pad(n.getSeconds())}`;
+}
+setInterval(updateTime, 1000);
+
+setInterval(() => { blinkOn = !blinkOn; drawMap(); }, 500);
+
+let alertTimer = null;
+function blinkAlert() {
+  clearTimeout(alertTimer);
+  if (!alertBlinking) return;
+  $("alert").textContent = alertBlinkOn ? ALERT_TEXT : "";
+  alertBlinkOn = !alertBlinkOn;
+  alertTimer = setTimeout(blinkAlert, 500);
+}
+
+$("bNext").onclick = nextStation;
+$("bDir").onclick = switchDirection;
+$("em").onclick = emergencyToggle;
+window.addEventListener("resize", drawMap);
+
+// Draggable control panel
+(() => {
+  const p = $("control"), t = $("ctitle");
+  let sx, sy, ox, oy, drag = false;
+  t.addEventListener("pointerdown", e => {
+    drag = true; sx = e.clientX; sy = e.clientY; ox = p.offsetLeft; oy = p.offsetTop;
+    t.setPointerCapture(e.pointerId);
+  });
+  t.addEventListener("pointermove", e => {
+    if (!drag) return;
+    p.style.left = Math.max(0, ox + e.clientX - sx) + "px";
+    p.style.top = Math.max(0, oy + e.clientY - sy) + "px";
+  });
+  t.addEventListener("pointerup", () => drag = false);
+})();
+
+updateDisplay();
+updateTime();
+</script>
+</body>
+</html>
